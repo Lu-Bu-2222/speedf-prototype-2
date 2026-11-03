@@ -1,0 +1,71 @@
+{
+  "sheet": 0,
+  "placeholders": {
+    "$XXXV": {
+      "type": "cell",
+      "format": "currency",
+      "cell": "'Cost Impact'!I8"
+    },
+    "$E1": {
+      "type": "cell",
+      "format": "number",
+      "cell": "C23"
+    },
+    "$ES": {
+      "type": "cell",
+      "format": "number",
+      "cell": "C24"
+    },
+    "$EC": {
+      "type": "cell",
+      "format": "number",
+      "cell": "C25"
+    },
+    "$EF": {
+      "type": "cell",
+      "format": "number",
+      "cell": "C26"
+    },
+    "$MFR": {
+      "type": "cell",
+      "format": "plain",
+      "cell": "D39*100"
+    },
+    "$XXXC": {
+      "type": "cell",
+      "format": "currency",
+      "sheet": "Cost Impact",
+      "cell": "Cost Impact!E8"
+    },
+    "$EEE": {
+      "type": "cell",
+      "format": "number",
+      "cell": "c16"
+    },
+    "$PEPMC": {
+      "type": "formula",
+      "format": "currency",
+      "expression": "(Cost Impact!E8/12)/c16"
+    },
+    "$PEPMV": {
+      "type": "formula",
+      "format": "currency",
+      "expression": "('Cost Impact'!I8/12)/c16"
+    },
+    "$TSAV": {
+      "type": "formula",
+      "format": "currency",
+      "expression": "('Cost Impact'!e8-'Cost Impact'!i8)"
+    },
+    "$PEPMSAV": {
+      "type": "formula",
+      "format": "currency",
+      "expression": "(('Cost Impact'!E8/12)/c16)-(('Cost Impact'!I8/12)/c16)"
+    },
+    "$OOPSAV": {
+      "type": "formula",
+      "format": "currency",
+      "expression": "(-1*(c16*('Cost Impact'!e28+'Cost Impact'!e29+'Cost Impact'!e30)-'Cost Impact'!e31))-(-1*(c16*('Cost Impact'!i28+'Cost Impact'!i29+'Cost Impact'!i30)-'Cost Impact'!i31))"
+    }
+  }
+}

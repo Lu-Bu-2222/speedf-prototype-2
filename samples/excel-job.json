@@ -1,0 +1,23 @@
+{
+  "job_type": "excel",
+  "sheet": 0,
+  "placeholders": {
+    "$BILLED_A": {
+      "type": "query",
+      "format": "currency",
+      "header_row": 1,
+      "filters": [
+        {
+          "column": "Type",
+          "op": "eq",
+          "value": "A"
+        }
+      ],
+      "aggregate": {
+        "fn": "sum",
+        "column": "Billed Charges"
+      },
+      "dest": "B1"
+    }
+  }
+}

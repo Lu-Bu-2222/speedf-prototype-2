@@ -1,0 +1,41 @@
+{
+  "sheet": 0,
+  "placeholders": {
+    "$XXXV": {
+      "type": "cell",
+      "format": "currency",
+      "cell": "'Cost Impact'!I8"
+    },
+    "$EE": {
+      "type": "cell",
+      "format": "number",
+      "cell": "C23"
+    },
+    "$ES": {
+      "type": "cell",
+      "format": "number",
+      "cell": "C24"
+    },
+    "$EC": {
+      "type": "cell",
+      "format": "number",
+      "cell": "C25"
+    },
+    "$EF": {
+      "type": "cell",
+      "format": "number",
+      "cell": "C26"
+    },
+    "$XX%": {
+      "type": "cell",
+      "format": "plain",
+      "cell": "D39"
+    },
+    "$XXXC": {
+      "type": "cell",
+      "format": "currency",
+      "sheet": "Cost Impact",
+      "cell": "Cost Impact!E8"
+    }
+  }
+}
