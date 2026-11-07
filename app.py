@@ -2,25 +2,32 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
+import time
 import tkinter as tk
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
 
 import customtkinter as ctk
 from openpyxl import load_workbook
 
-from filler import FillError, generate, load_mappings, save_mappings
+from filler import FillError, load_mappings, save_mappings
 from preview_render import fill_preview_document, render_output_pages
 
 ROOT = Path(__file__).resolve().parent
 MAPPINGS_PATH = ROOT / "mappings.json"
 PRESETS_DIR = ROOT / "presets"
+ASSETS = ROOT / "assets"
+FONT_DIR = ASSETS / "fonts"
 
 BG = "#F4F4F5"
-HEADER = "#FFFFFF"
+HEADER = "#0B1F33"
 NAVY = "#09090B"
 BLUE = "#18181B"
 BLUE_SOFT = "#FAFAFA"
@@ -30,13 +37,40 @@ TEXT = "#09090B"
 OK = "#16A34A"
 ERR = "#DC2626"
 WHITE = "#FFFFFF"
-BORDER = "#E4E4E7"
-LINE = "#E4E4E7"
+BORDER = "#94A3B8"
+LINE = "#94A3B8"
+BORDER_W = 1
 PRIMARY = "#18181B"
 PRIMARY_HOVER = "#27272A"
 ACCENT = "#F4F4F5"
 POPOVER = "#FFFFFF"
 HOVER = "#F4F4F5"
+RIBBON_MUTED = "#94A3B8"
+
+
+def _register_geist() -> str:
+    try:
+        import ctypes
+
+        gdi32 = ctypes.windll.gdi32
+        for name in ("Geist-Regular.ttf", "Geist-SemiBold.ttf", "Geist-Bold.ttf"):
+            path = FONT_DIR / name
+            if path.is_file():
+                gdi32.AddFontResourceExW(str(path), 0x10, 0)
+        return "Geist"
+    except Exception:
+        return "Segoe UI"
+
+
+FONT_FAMILY = _register_geist()
+
+
+def font_h(size: int = 16):
+    return ctk.CTkFont(family=FONT_FAMILY, size=size, weight="bold")
+
+
+def font_b(size: int = 13):
+    return ctk.CTkFont(family=FONT_FAMILY, size=size)
 
 
 def _shorten(path: str, max_len: int = 36) -> str:
@@ -97,7 +131,7 @@ class Tooltip:
             fg=WHITE,
             padx=10,
             pady=6,
-            font=("Segoe UI", 9),
+            font=(FONT_FAMILY, 10),
             relief="flat",
         )
         label.pack()
@@ -125,49 +159,52 @@ class ShadcnSelect(ctk.CTkFrame):
         self._command = command
         self._value = self._values[0] if self._values else ""
         self._width = width
+        self.pack_propagate(False)
+        self.configure(width=width, height=height)
 
-        self.trigger = ctk.CTkFrame(
+        self.trigger = tk.Frame(
             self,
-            fg_color=WHITE,
-            border_width=1,
-            border_color=BORDER,
-            corner_radius=6,
-            height=height,
-            width=width,
+            bg=WHITE,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            highlightcolor=BORDER,
+            bd=0,
         )
         self.trigger.pack(fill="both", expand=True)
-        self.trigger.grid_columnconfigure(0, weight=1)
-        self.trigger.grid_rowconfigure(0, weight=1)
+        inner = ctk.CTkFrame(self.trigger, fg_color=WHITE, corner_radius=0)
+        inner.pack(fill="both", expand=True)
+        inner.grid_columnconfigure(0, weight=1)
+        inner.grid_rowconfigure(0, weight=1)
 
         self._value_label = ctk.CTkLabel(
-            self.trigger,
+            inner,
             text="",
             text_color=TEXT,
-            font=ctk.CTkFont(size=12),
+            font=font_b(12),
             anchor="w",
         )
         self._value_label.grid(row=0, column=0, sticky="nsew", padx=(8, 4))
 
-        chev_size = max(height - 6, 20)
+        chev_size = max(height - 8, 18)
         self._chevron = ctk.CTkLabel(
-            self.trigger,
+            inner,
             text="▾",
             width=chev_size,
             height=chev_size,
-            corner_radius=5,
+            corner_radius=4,
             fg_color=HOVER,
             text_color=PRIMARY,
-            font=ctk.CTkFont(size=16, weight="bold"),
+            font=font_h(14),
             anchor="center",
         )
-        self._chevron.grid(row=0, column=1, padx=(0, 3), pady=3, sticky="")
+        self._chevron.grid(row=0, column=1, padx=(0, 4), pady=3, sticky="")
 
-        for widget in (self.trigger, self._value_label, self._chevron):
+        for widget in (self.trigger, inner, self._value_label, self._chevron):
             widget.bind("<Button-1>", lambda _e: self._open())
-            widget.configure(cursor="hand2")
-
-        self.pack_propagate(False)
-        self.configure(width=width, height=height)
+            try:
+                widget.configure(cursor="hand2")
+            except Exception:
+                pass
         self._refresh_trigger()
 
     def get(self) -> str:
@@ -201,7 +238,7 @@ class ShadcnSelect(ctk.CTkFrame):
             activeforeground=TEXT,
             relief="solid",
             borderwidth=1,
-            font=("Segoe UI", 10),
+            font=(FONT_FAMILY, 10),
         )
         for item in self._values:
             mark = "✓  " if item == self._value else "     "
@@ -231,7 +268,7 @@ class FileCard(ctk.CTkFrame):
         browse_command,
         clear_command,
     ) -> None:
-        super().__init__(master, fg_color=WHITE, corner_radius=10, border_width=1, border_color=BORDER)
+        super().__init__(master, fg_color=WHITE, corner_radius=10, border_width=BORDER_W, border_color=BORDER)
         self.browse_command = browse_command
         self.clear_command = clear_command
         self.empty_hint = "No file selected"
@@ -243,10 +280,10 @@ class FileCard(ctk.CTkFrame):
             text=icon,
             width=28,
             height=28,
-            corner_radius=7,
+            corner_radius=6,
             fg_color=icon_color,
             text_color=WHITE,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=font_h(13),
         )
         self.badge.grid(row=0, column=0, padx=(8, 6), pady=4)
 
@@ -257,7 +294,7 @@ class FileCard(ctk.CTkFrame):
             titles,
             text=title,
             text_color=NAVY,
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=font_h(14),
             anchor="w",
             height=16,
             width=160,
@@ -267,14 +304,14 @@ class FileCard(ctk.CTkFrame):
             titles,
             text=subtitle,
             text_color=MUTED,
-            font=ctk.CTkFont(size=10),
+            font=font_b(10),
             anchor="w",
             height=13,
             width=160,
         )
         self.subtitle_label.pack(anchor="w", pady=0)
 
-        chip = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=8, border_width=1, border_color=BORDER)
+        chip = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=8, border_width=BORDER_W, border_color=BORDER)
         chip.grid(row=0, column=2, sticky="ew", padx=6, pady=6)
         chip.grid_columnconfigure(0, weight=1)
         self.filename = ctk.CTkLabel(
@@ -305,10 +342,10 @@ class FileCard(ctk.CTkFrame):
             corner_radius=8,
             fg_color=WHITE,
             hover_color=HOVER,
-            border_width=1,
+            border_width=BORDER_W,
             border_color=BORDER,
             text_color=TEXT,
-            font=ctk.CTkFont(size=12),
+            font=font_b(12),
             command=self.browse_command,
         ).grid(row=0, column=3, padx=(0, 6), pady=6)
 
@@ -331,7 +368,7 @@ class FileCard(ctk.CTkFrame):
         self.status.configure(text=detail or "Loaded", text_color=OK)
 
     def set_labels(self, icon: str, icon_color: str, title: str, subtitle: str) -> None:
-        self.badge.configure(text=icon, fg_color=icon_color)
+        self.badge.configure(text=icon, fg_color=icon_color, image="")
         self.title_label.configure(text=title)
         self.subtitle_label.configure(text=subtitle)
 
@@ -359,9 +396,40 @@ OP_TO_CODE = {
     "<=": "lte",
 }
 CODE_TO_OP = {code: label for label, code in OP_TO_CODE.items()}
-JOB_LABELS = ["Excel → Word", "Excel → Excel", "Excel → PDF"]
-JOB_CODES = {"Excel → Word": "word", "Excel → Excel": "excel", "Excel → PDF": "pdf"}
+JOB_LABELS = ["Excel → Word", "Excel → Excel", "Excel → PDF", "Excel → Slides"]
+JOB_CODES = {
+    "Excel → Word": "word",
+    "Excel → Excel": "excel",
+    "Excel → PDF": "pdf",
+    "Excel → Slides": "slides",
+}
+JOB_TAB_TEXT = {
+    "Excel → Word": "Excel to Word",
+    "Excel → Excel": "Excel to Excel",
+    "Excel → PDF": "Excel to PDF",
+    "Excel → Slides": "Excel to Slides",
+}
 CODE_TO_JOB = {code: label for label, code in JOB_CODES.items()}
+JOB_SUFFIX = {"word": ".docx", "excel": ".xlsx", "pdf": ".pdf", "slides": ".pptx"}
+
+
+def creations_dir() -> Path:
+    docs = Path.home() / "Documents"
+    base = docs if docs.is_dir() else Path.home()
+    folder = base / "Friendlyfill Creations"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def stamped_output_path(template: Path, suffix: str) -> Path:
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    folder = creations_dir()
+    dest = folder / f"{template.stem}_{stamp}{suffix}"
+    extra = 2
+    while dest.exists():
+        dest = folder / f"{template.stem}_{stamp}_{extra}{suffix}"
+        extra += 1
+    return dest
 
 
 class FilterRow(ctk.CTkFrame):
@@ -369,14 +437,14 @@ class FilterRow(ctk.CTkFrame):
         super().__init__(master, fg_color="transparent")
         spec = spec or {}
         self.grid_columnconfigure(0, weight=1)
-        self.column = ctk.CTkEntry(self, placeholder_text="Type", height=28, fg_color=WHITE, border_color=BORDER, text_color=NAVY)
+        self.column = ctk.CTkEntry(self, placeholder_text="Type", height=28, fg_color=WHITE, border_color=BORDER, border_width=BORDER_W, text_color=NAVY, font=font_b(12))
         self.column.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         if spec.get("column"):
             self.column.insert(0, spec["column"])
         self.op = ShadcnSelect(self, values=OP_LABELS, width=110, height=28)
         self.op.set(CODE_TO_OP.get(spec.get("op", "eq"), "equals"))
         self.op.grid(row=0, column=1, padx=2)
-        self.value = ctk.CTkEntry(self, placeholder_text="A", height=28, width=90, fg_color=WHITE, border_color=BORDER, text_color=NAVY)
+        self.value = ctk.CTkEntry(self, placeholder_text="A", height=28, width=90, fg_color=WHITE, border_color=BORDER, border_width=BORDER_W, text_color=NAVY, font=font_b(12))
         self.value.grid(row=0, column=2, padx=2)
         if spec.get("value") not in (None, ""):
             self.value.insert(0, str(spec.get("value")))
@@ -400,7 +468,7 @@ class MappingRow(ctk.CTkFrame):
             master,
             fg_color=WHITE,
             corner_radius=10,
-            border_width=1,
+            border_width=BORDER_W,
             border_color=BORDER,
         )
         self.grid_columnconfigure(0, weight=1)
@@ -425,9 +493,11 @@ class MappingRow(ctk.CTkFrame):
             placeholder_text="$XXX",
             fg_color=WHITE,
             border_color=BORDER,
+            border_width=BORDER_W,
             text_color=NAVY,
             height=28,
             width=72,
+            font=font_b(12),
         )
         self.placeholder.grid(row=0, column=1, sticky="ew", padx=2)
         self.placeholder.insert(0, key)
@@ -462,9 +532,11 @@ class MappingRow(ctk.CTkFrame):
             placeholder_text="sheet",
             fg_color=WHITE,
             border_color=BORDER,
+            border_width=BORDER_W,
             text_color=TEXT,
             height=28,
             width=72,
+            font=font_b(12),
         )
         self.sheet.grid(row=1, column=0, columnspan=2, sticky="ew", padx=(0, 2), pady=(4, 0))
         if spec.get("sheet") not in (None, "", 0):
@@ -475,9 +547,11 @@ class MappingRow(ctk.CTkFrame):
             placeholder_text="Write to",
             fg_color=WHITE,
             border_color=BORDER,
+            border_width=BORDER_W,
             text_color=TEXT,
             height=28,
             width=88,
+            font=font_b(12),
         )
         self.dest.grid(row=1, column=2, columnspan=3, sticky="ew", padx=2, pady=(4, 0))
         if spec.get("dest"):
@@ -488,7 +562,7 @@ class MappingRow(ctk.CTkFrame):
             self,
             fg_color=WHITE,
             border_color=BORDER,
-            border_width=1,
+            border_width=BORDER_W,
             text_color=TEXT,
             height=72,
             wrap="word",
@@ -502,7 +576,7 @@ class MappingRow(ctk.CTkFrame):
         elif kind != "query":
             self.source.insert("1.0", spec.get("cell", ""))
 
-        self.query_box = ctk.CTkFrame(self, fg_color=ACCENT, corner_radius=8, border_width=1, border_color=BORDER)
+        self.query_box = ctk.CTkFrame(self, fg_color=ACCENT, corner_radius=8, border_width=BORDER_W, border_color=BORDER)
         self.query_box.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 8))
         self.query_box.grid_columnconfigure(1, weight=1)
 
@@ -619,16 +693,64 @@ class MappingRow(ctk.CTkFrame):
         return key, spec
 
 
+class JobTabs(ctk.CTkFrame):
+    def __init__(self, master, command=None) -> None:
+        super().__init__(master, fg_color="transparent")
+        self._command = command
+        self._value = "Excel → Word"
+        self._buttons: dict[str, ctk.CTkButton] = {}
+        for label in JOB_LABELS:
+            btn = ctk.CTkButton(
+                self,
+                text=JOB_TAB_TEXT[label],
+                width=108,
+                height=28,
+                corner_radius=0,
+                fg_color="transparent",
+                hover_color="#123049",
+                text_color=WHITE,
+                font=font_b(13),
+                command=lambda value=label: self._pick(value),
+            )
+            btn.pack(side="left", padx=8)
+            self._buttons[label] = btn
+        self._refresh()
+
+    def get(self) -> str:
+        return self._value
+
+    def set(self, value: str) -> None:
+        if value in self._buttons:
+            self._value = value
+            self._refresh()
+
+    def _pick(self, value: str) -> None:
+        self.set(value)
+        if self._command:
+            self._command(value)
+
+    def _refresh(self) -> None:
+        for label, btn in self._buttons.items():
+            active = label == self._value
+            btn.configure(font=font_h(13) if active else font_b(13), text_color=WHITE if active else RIBBON_MUTED)
+
+
 class App(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         ctk.set_appearance_mode("light")
         ctk.set_default_color_theme("blue")
 
-        self.title("Speedyf prototype-2")
+        self.title("FriendlyFill")
         self.geometry("1320x820")
         self.minsize(1140, 700)
         self.configure(fg_color=BG)
+        ico = ASSETS / "ff.ico"
+        if ico.is_file():
+            try:
+                self.iconbitmap(str(ico))
+            except Exception:
+                pass
 
         self.excel_path: Path | None = None
         self.template_path: Path | None = None
@@ -643,17 +765,20 @@ class App(ctk.CTk):
         self.preview_docx: Path | None = None
         self._preview_ctk_image = None
 
-        self.grid_columnconfigure(0, weight=5)
-        self.grid_columnconfigure(1, weight=0)
-        self.grid_columnconfigure(2, weight=5)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(1, weight=1)
         self._spin_job = None
         self._generating = False
+        self._job_proc: subprocess.Popen | None = None
+        self._job_result: Path | None = None
+        self._job_status: Path | None = None
+        self._job_started = 0.0
+        self._job_output: Path | None = None
 
         self._build_menubar()
         self._build_header()
         self._build_left()
-        self._build_middle()
         self._build_right()
 
         self._load_mapping_rows()
@@ -671,89 +796,83 @@ class App(ctk.CTk):
         self.configure(menu=menubar)
 
     def _build_header(self) -> None:
-        header = ctk.CTkFrame(self, fg_color=HEADER, corner_radius=0, border_width=0)
-        header.grid(row=0, column=0, columnspan=3, sticky="ew")
+        header = ctk.CTkFrame(self, fg_color=HEADER, corner_radius=0, height=64)
+        header.grid(row=0, column=0, columnspan=2, sticky="ew")
         header.grid_columnconfigure(3, weight=1)
-        rule = ctk.CTkFrame(header, fg_color=BORDER, height=1, corner_radius=0)
-        rule.grid(row=1, column=0, columnspan=5, sticky="ew")
+        header.grid_propagate(False)
 
-        ctk.CTkLabel(
-            header,
-            text="S",
-            width=28,
-            height=28,
-            corner_radius=8,
-            fg_color=PRIMARY,
-            text_color=WHITE,
-            font=ctk.CTkFont(size=14, weight="bold"),
-        ).grid(row=0, column=0, padx=(14, 6), pady=8)
+        left = tk.Canvas(header, width=40, height=64, highlightthickness=0, bd=0, bg=HEADER)
+        left.grid(row=0, column=0, sticky="nsw")
+        left.create_polygon(0, 32, 26, 8, 26, 56, fill="#2F6BFF", outline="")
+        left.create_polygon(8, 22, 8, 42, 40, 32, fill="#2F9B55", outline="")
 
-        ctk.CTkLabel(
-            header,
-            text="Speedyf",
-            text_color=NAVY,
-            font=ctk.CTkFont(size=16, weight="bold"),
-        ).grid(row=0, column=1, sticky="w")
+        brand = ctk.CTkFrame(header, fg_color="transparent")
+        brand.grid(row=0, column=1, sticky="w", padx=(6, 10))
+        mark_path = ASSETS / "ff-mark.png"
+        if mark_path.is_file():
+            from PIL import Image
 
+            raw = Image.open(mark_path).convert("RGBA")
+            self._logo_image = ctk.CTkImage(light_image=raw, dark_image=raw, size=(28, 28))
+            ctk.CTkLabel(brand, text="", image=self._logo_image).pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(brand, text="FriendlyFill", text_color=WHITE, font=font_h(16)).pack(side="left")
         ctk.CTkLabel(
-            header,
-            text="  |  Save you time — All Data Stays On Your Machine",
-            text_color=MUTED,
-            font=ctk.CTkFont(size=11),
-            anchor="w",
-        ).grid(row=0, column=2, sticky="w", padx=(0, 12))
+            brand,
+            text="  Save you time — all data stays on your machine",
+            text_color=RIBBON_MUTED,
+            font=font_b(11),
+        ).pack(side="left", padx=(6, 0))
+
+        self.job_menu = JobTabs(header, command=self._on_job_type)
+        self.job_menu.grid(row=0, column=2, padx=(8, 4))
+        self.job_menu.set("Excel → Word")
+
+        mid = tk.Canvas(header, width=96, height=64, highlightthickness=0, bd=0, bg=HEADER)
+        mid.grid(row=0, column=3, sticky="e")
+        mid.create_polygon(6, 16, 6, 48, 42, 32, fill="#2F9B55", outline="")
+        mid.create_polygon(52, 16, 52, 48, 88, 32, fill="#F59E0B", outline="")
 
         steps = ctk.CTkFrame(header, fg_color="transparent")
-        steps.grid(row=0, column=3, sticky="w")
+        steps.grid(row=0, column=4, sticky="e", padx=(4, 4))
         self.step_pills: list[tuple[ctk.CTkLabel, ctk.CTkLabel]] = []
         labels = ["Select files", "Generate", "Complete"]
         for i, label in enumerate(labels):
             wrap = ctk.CTkFrame(steps, fg_color="transparent")
-            wrap.pack(side="left", padx=4)
+            wrap.pack(side="left", padx=5)
             num = ctk.CTkLabel(
                 wrap,
                 text=str(i + 1),
-                width=22,
-                height=22,
-                corner_radius=11,
-                fg_color=PRIMARY if i == 0 else WHITE,
-                text_color=WHITE if i == 0 else MUTED,
-                font=ctk.CTkFont(size=11, weight="bold"),
+                width=18,
+                height=18,
+                corner_radius=9,
+                fg_color=WHITE if i == 0 else HEADER,
+                text_color=HEADER if i == 0 else RIBBON_MUTED,
+                font=font_h(10),
             )
-            num.pack(side="left", padx=(0, 6))
-            caption = ctk.CTkLabel(
-                wrap,
-                text=label,
-                text_color=TEXT if i == 0 else MUTED,
-                font=ctk.CTkFont(size=11),
-            )
+            num.pack(side="left", padx=(0, 5))
+            caption = ctk.CTkLabel(wrap, text=label, text_color=WHITE if i == 0 else RIBBON_MUTED, font=font_b(11))
             caption.pack(side="left")
             self.step_pills.append((num, caption))
-            if i < 2:
-                ctk.CTkLabel(steps, text="—", text_color=BORDER, font=ctk.CTkFont(size=11)).pack(side="left", padx=6)
 
-        self.job_menu = ShadcnSelect(
-            header,
-            values=JOB_LABELS,
-            width=148,
-            height=28,
-            command=self._on_job_type,
-        )
-        self.job_menu.set("Excel → Word")
-        self.job_menu.grid(row=0, column=4, padx=(8, 14), pady=8, sticky="e")
+        right = tk.Canvas(header, width=120, height=64, highlightthickness=0, bd=0, bg=HEADER)
+        right.grid(row=0, column=5, sticky="nse")
+        right.create_polygon(6, 18, 6, 46, 38, 32, fill="#2F9B55", outline="")
+        right.create_polygon(34, 8, 62, 8, 48, 36, fill="#E11D48", outline="")
+        right.create_polygon(86, 10, 86, 40, 54, 25, fill="#2563EB", outline="")
+        right.create_polygon(78, 22, 78, 52, 114, 37, fill="#F59E0B", outline="")
 
     def _set_step(self, index: int) -> None:
         for i, (num, caption) in enumerate(self.step_pills):
             active = i == index
             num.configure(
-                fg_color=PRIMARY if active else WHITE,
-                text_color=WHITE if active else MUTED,
+                fg_color=WHITE if active else HEADER,
+                text_color=HEADER if active else RIBBON_MUTED,
             )
-            caption.configure(text_color=TEXT if active else MUTED)
+            caption.configure(text_color=WHITE if active else RIBBON_MUTED)
 
     def _build_left(self) -> None:
         left = ctk.CTkFrame(self, fg_color="transparent")
-        left.grid(row=1, column=0, sticky="nsew", padx=(20, 8), pady=(8, 14))
+        left.grid(row=1, column=0, sticky="nsew", padx=(20, 10), pady=(8, 14))
         left.grid_columnconfigure(0, weight=1)
         left.grid_rowconfigure(2, weight=1)
 
@@ -779,7 +898,7 @@ class App(ctk.CTk):
         )
         self.word_box.grid(row=1, column=0, sticky="ew", pady=(0, 6))
 
-        mapping_box = ctk.CTkFrame(left, fg_color=WHITE, corner_radius=12, border_width=1, border_color=BORDER)
+        mapping_box = ctk.CTkFrame(left, fg_color=WHITE, corner_radius=12, border_width=BORDER_W, border_color=BORDER)
         mapping_box.grid(row=2, column=0, sticky="nsew")
         mapping_box.grid_columnconfigure(0, weight=1)
         mapping_box.grid_rowconfigure(2, weight=1)
@@ -794,14 +913,14 @@ class App(ctk.CTk):
             titles,
             text="Field Mapping",
             text_color=NAVY,
-            font=ctk.CTkFont(size=15, weight="bold"),
+            font=font_h(15),
             anchor="w",
         ).pack(anchor="w")
         self.mapping_hint = ctk.CTkLabel(
             titles,
             text="Map placeholders, cells, formulas, or filter → sum queries.",
             text_color=MUTED,
-            font=ctk.CTkFont(size=12),
+            font=font_b(12),
             anchor="w",
         )
         self.mapping_hint.pack(anchor="w")
@@ -827,10 +946,10 @@ class App(ctk.CTk):
             corner_radius=8,
             fg_color=WHITE,
             hover_color=HOVER,
-            border_width=1,
+            border_width=BORDER_W,
             border_color=BORDER,
             text_color=TEXT,
-            font=ctk.CTkFont(size=12),
+            font=font_b(12),
             command=self._save_preset,
         ).grid(row=1, column=1, padx=2)
         ctk.CTkButton(
@@ -841,10 +960,10 @@ class App(ctk.CTk):
             corner_radius=8,
             fg_color=WHITE,
             hover_color=HOVER,
-            border_width=1,
+            border_width=BORDER_W,
             border_color=BORDER,
             text_color=TEXT,
-            font=ctk.CTkFont(size=12),
+            font=font_b(12),
             command=self._import_preset,
         ).grid(row=1, column=2, padx=(2, 0))
 
@@ -858,55 +977,54 @@ class App(ctk.CTk):
         self.mapping_list.grid_columnconfigure(0, weight=1)
         self.mapping_list.grid_columnconfigure(1, weight=1)
 
+        foot = ctk.CTkFrame(mapping_box, fg_color="transparent")
+        foot.grid(row=3, column=0, sticky="ew", padx=12, pady=(4, 10))
+        foot.grid_columnconfigure(0, weight=1)
         ctk.CTkButton(
-            mapping_box,
+            foot,
             text="+  Add Mapping",
             height=34,
             corner_radius=8,
             hover_color=HOVER,
             text_color=TEXT,
-            border_width=1,
+            border_width=BORDER_W,
             border_color=BORDER,
             fg_color=WHITE,
-            font=ctk.CTkFont(size=13, weight="bold"),
+            font=font_h(13),
             anchor="w",
             command=self._add_blank_mapping,
-        ).grid(row=3, column=0, sticky="w", padx=12, pady=(0, 8))
+        ).grid(row=0, column=0, sticky="w")
 
-    def _build_middle(self) -> None:
-        mid = ctk.CTkFrame(self, fg_color="transparent", width=130)
-        mid.grid(row=1, column=1, sticky="ns", pady=12)
-        mid.grid_rowconfigure(0, weight=1)
-        mid.grid_rowconfigure(4, weight=1)
-
-        arrow = ctk.CTkLabel(
-            mid,
+        actions = ctk.CTkFrame(foot, fg_color="transparent")
+        actions.grid(row=0, column=1, sticky="e")
+        ctk.CTkLabel(
+            actions,
             text="→",
-            width=36,
-            height=36,
-            corner_radius=18,
+            width=32,
+            height=32,
+            corner_radius=16,
             fg_color=HOVER,
-            text_color=MUTED,
-            font=ctk.CTkFont(size=16),
-        )
-        arrow.grid(row=1, column=0, pady=(0, 12))
-
+            text_color=PRIMARY,
+            font=font_h(16),
+        ).pack(side="left", padx=(0, 8))
+        gen_wrap = ctk.CTkFrame(actions, fg_color="transparent")
+        gen_wrap.pack(side="left")
         self.generate_btn = ctk.CTkButton(
-            mid,
+            gen_wrap,
             text="Generate",
             width=118,
-            height=40,
+            height=34,
             corner_radius=8,
             fg_color=PRIMARY,
             hover_color=PRIMARY_HOVER,
             text_color=WHITE,
-            font=ctk.CTkFont(size=14, weight="bold"),
+            font=font_h(14),
             command=self._generate,
         )
-        self.generate_btn.grid(row=2, column=0)
-
+        self.generate_btn.pack()
+        Tooltip(self.generate_btn, "Click here to generate the file.")
         self.gen_spinner = ctk.CTkProgressBar(
-            mid,
+            gen_wrap,
             width=118,
             height=4,
             corner_radius=2,
@@ -914,12 +1032,12 @@ class App(ctk.CTk):
             progress_color=PRIMARY,
             fg_color=BORDER,
         )
-        self.gen_spinner.grid(row=3, column=0, pady=(8, 0))
-        self.gen_spinner.grid_remove()
+        self.gen_spinner.pack(pady=(4, 0))
+        self.gen_spinner.pack_forget()
 
     def _build_right(self) -> None:
-        right = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=12, border_width=1, border_color=BORDER)
-        right.grid(row=1, column=2, sticky="nsew", padx=(8, 20), pady=(8, 14))
+        right = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=12, border_width=BORDER_W, border_color=BORDER)
+        right.grid(row=1, column=1, sticky="nsew", padx=(10, 20), pady=(8, 14))
         right.grid_columnconfigure(0, weight=1)
         right.grid_rowconfigure(2, weight=1)
 
@@ -931,14 +1049,14 @@ class App(ctk.CTk):
             top,
             text="Output Preview",
             text_color=NAVY,
-            font=ctk.CTkFont(size=17, weight="bold"),
+            font=font_h(17),
             anchor="w",
         ).grid(row=0, column=0, sticky="w")
         self.ready_badge = ctk.CTkLabel(
             top,
             text="Waiting for files",
             text_color=MUTED,
-            font=ctk.CTkFont(size=12, weight="bold"),
+            font=font_h(12),
             anchor="e",
         )
         self.ready_badge.grid(row=0, column=1, sticky="e")
@@ -950,7 +1068,7 @@ class App(ctk.CTk):
             anchor="w",
         ).grid(row=1, column=0, sticky="ew", padx=16)
 
-        paper = ctk.CTkFrame(right, fg_color=WHITE, corner_radius=12, border_width=1, border_color=LINE)
+        paper = ctk.CTkFrame(right, fg_color=WHITE, corner_radius=12, border_width=BORDER_W, border_color=LINE)
         paper.grid(row=2, column=0, sticky="nsew", padx=16, pady=10)
         paper.grid_columnconfigure(0, weight=1)
         paper.grid_rowconfigure(1, weight=1)
@@ -961,18 +1079,18 @@ class App(ctk.CTk):
 
         self.prev_page_btn = ctk.CTkButton(
             tools, text="<", width=28, height=26, fg_color=WHITE, hover_color=HOVER,
-            border_width=1, border_color=BORDER, text_color=NAVY, command=self._preview_prev,
+            border_width=BORDER_W, border_color=BORDER, text_color=NAVY, command=self._preview_prev,
         )
         self.prev_page_btn.pack(side="left", padx=(4, 2))
         self.page_label = ctk.CTkLabel(tools, text="– / –", text_color=MUTED, font=ctk.CTkFont(size=12))
         self.page_label.pack(side="left", padx=4)
         self.next_page_btn = ctk.CTkButton(
             tools, text=">", width=28, height=26, fg_color=WHITE, hover_color=HOVER,
-            border_width=1, border_color=BORDER, text_color=NAVY, command=self._preview_next,
+            border_width=BORDER_W, border_color=BORDER, text_color=NAVY, command=self._preview_next,
         )
         self.next_page_btn.pack(side="left", padx=2)
 
-        ctk.CTkButton(
+        preview_btn = ctk.CTkButton(
             tools,
             text="Update Preview",
             width=130,
@@ -980,12 +1098,14 @@ class App(ctk.CTk):
             corner_radius=8,
             fg_color=WHITE,
             hover_color=HOVER,
-            border_width=1,
+            border_width=BORDER_W,
             border_color=BORDER,
             text_color=TEXT,
-            font=ctk.CTkFont(size=12),
+            font=font_b(12),
             command=self._preview_update,
-        ).pack(side="left", padx=10)
+        )
+        preview_btn.pack(side="left", padx=10)
+        Tooltip(preview_btn, "Click this to view the updated preview of what your output will look like.")
 
         ctk.CTkButton(
             tools,
@@ -994,7 +1114,7 @@ class App(ctk.CTk):
             height=26,
             fg_color=WHITE,
             hover_color=HOVER,
-            border_width=1,
+            border_width=BORDER_W,
             border_color=BORDER,
             text_color=NAVY,
             command=self._open_document,
@@ -1006,7 +1126,7 @@ class App(ctk.CTk):
             height=26,
             fg_color=WHITE,
             hover_color=HOVER,
-            border_width=1,
+            border_width=BORDER_W,
             border_color=BORDER,
             text_color=NAVY,
             command=self._open_folder,
@@ -1036,6 +1156,14 @@ class App(ctk.CTk):
             anchor="w",
         )
         self.status.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self._preview_panel = right
+        right.bind("<Configure>", self._sync_status_wrap)
+
+    def _sync_status_wrap(self, _event=None) -> None:
+        width = self._preview_panel.winfo_width()
+        if width <= 1:
+            return
+        self.status.configure(wraplength=max(int(width * 0.85), 200))
 
     def _set_preview_message(self, text: str) -> None:
         self.preview_pages = []
@@ -1091,6 +1219,7 @@ class App(ctk.CTk):
                 "word": {".docx"},
                 "excel": {".xlsx", ".xlsm"},
                 "pdf": {".pdf", ".docx", ".xlsx", ".xlsm"},
+                "slides": {".pptx"},
             }[job]
             if self.template_path.suffix.lower() not in ok:
                 self._clear_word()
@@ -1107,6 +1236,10 @@ class App(ctk.CTk):
             self.word_box.set_labels("P", "#B91C1C", "PDF Template", "Fillable PDF or Word/Excel")
             if self.mapping_hint:
                 self.mapping_hint.configure(text="PDF form fields should match $EE or EE. Word/Excel templates are printed to PDF.")
+        elif job == "slides":
+            self.word_box.set_labels("S", "#C43E1C", "PowerPoint Template", "Slides to fill")
+            if self.mapping_hint:
+                self.mapping_hint.configure(text="Put $tags in text boxes on the slides, then map them like Word.")
         else:
             self.word_box.set_labels("W", "#2B579A", "Word Template", "Template to fill")
             if self.mapping_hint:
@@ -1315,10 +1448,10 @@ class App(ctk.CTk):
     def _refresh_ready(self) -> None:
         ready = bool(self.excel_path and self.template_path)
         if ready:
-            self.ready_badge.configure(text="●  Ready to generate", text_color=OK)
+            self.ready_badge.configure(text="●  Ready to generate", text_color=OK, font=font_h(12))
             self._set_step(1)
         else:
-            self.ready_badge.configure(text="Waiting for files", text_color=MUTED)
+            self.ready_badge.configure(text="Waiting for files", text_color=MUTED, font=font_h(12))
             self._set_step(0)
 
     def _pick_excel(self) -> None:
@@ -1344,16 +1477,14 @@ class App(ctk.CTk):
             "word": [("Word", "*.docx"), ("All files", "*.*")],
             "excel": [("Excel template", "*.xlsx *.xlsm"), ("All files", "*.*")],
             "pdf": [("PDF / Word / Excel", "*.pdf *.docx *.xlsx *.xlsm"), ("All files", "*.*")],
+            "slides": [("PowerPoint", "*.pptx"), ("All files", "*.*")],
         }[job]
         path = filedialog.askopenfilename(title="Choose template", filetypes=types)
         if not path:
             return
         self.template_path = Path(path)
         self.word_box.set_file(self.template_path, "File loaded")
-        suffix = { "word": ".docx", "excel": ".xlsx", "pdf": ".pdf" }[job]
-        suggested = self.template_path.with_name(self.template_path.stem + f"-filled{suffix}")
-        if self.output_path is None or "-filled." in self.output_path.name:
-            self.output_path = suggested
+        self.output_path = stamped_output_path(self.template_path, JOB_SUFFIX[job])
         self._set_preview_message("Click Preview update to fill mappings and show the real pages.")
         self.status.configure(text="Template selected. Click Preview update to check mappings.", text_color=MUTED)
         self._refresh_ready()
@@ -1368,7 +1499,7 @@ class App(ctk.CTk):
         self._generating = busy
         if busy:
             self.generate_btn.configure(state="disabled", text="Generating…")
-            self.gen_spinner.grid()
+            self.gen_spinner.pack(pady=(4, 0))
             try:
                 self.gen_spinner.start()
             except Exception:
@@ -1379,7 +1510,7 @@ class App(ctk.CTk):
                 self.gen_spinner.stop()
             except Exception:
                 pass
-            self.gen_spinner.grid_remove()
+            self.gen_spinner.pack_forget()
             self.generate_btn.configure(state="normal", text="Generate")
 
     def _generate(self) -> None:
@@ -1397,28 +1528,98 @@ class App(ctk.CTk):
             self.status.configure(text="Add at least one mapping.", text_color=ERR)
             return
 
-        output = self.output_path
-        if output is None:
-            suffix = { "word": ".docx", "excel": ".xlsx", "pdf": ".pdf" }[self._job_code()]
-            output = self.template_path.with_name(self.template_path.stem + f"-filled{suffix}")
-            self.output_path = output
+        output = stamped_output_path(self.template_path, JOB_SUFFIX[self._job_code()])
+        self.output_path = output
 
         if output.resolve() == self.template_path.resolve():
             self.status.configure(text="Output cannot overwrite the template.", text_color=ERR)
             return
 
-        self._set_generating(True)
-        self.update_idletasks()
-        self.update()
+        work_dir = Path(tempfile.mkdtemp(prefix="speedyf-job-"))
+        result_path = work_dir / "result.json"
+        status_path = work_dir / "status.txt"
+        status_path.write_text("Starting…", encoding="utf-8")
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         try:
-            replacements, hits = generate(self.excel_path, self.template_path, output, MAPPINGS_PATH)
-        except FillError as exc:
-            self._on_generate_fail(exc, "Could not fill document")
-            return
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(ROOT / "job_worker.py"),
+                    str(self.excel_path),
+                    str(self.template_path),
+                    str(output),
+                    str(MAPPINGS_PATH),
+                    str(result_path),
+                    str(status_path),
+                ],
+                cwd=str(ROOT),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                creationflags=flags,
+            )
         except Exception as exc:
             self._on_generate_fail(exc, "Unexpected error")
             return
-        self._on_generate_ok(output, replacements, hits)
+
+        self._job_proc = proc
+        self._job_result = result_path
+        self._job_status = status_path
+        self._job_output = output
+        self._job_started = time.time()
+        self._set_generating(True)
+        self.after(200, self._poll_generate)
+
+    def _poll_generate(self) -> None:
+        proc = self._job_proc
+        if proc is None:
+            return
+        code = proc.poll()
+        if code is None:
+            elapsed = max(1, int(time.time() - self._job_started))
+            stage = "Working"
+            status_path = getattr(self, "_job_status", None)
+            if status_path and Path(status_path).is_file():
+                try:
+                    stage = Path(status_path).read_text(encoding="utf-8").strip() or stage
+                except Exception:
+                    pass
+            self.status.configure(
+                text=f"{stage}… {elapsed}s. The file is written before any preview.",
+                text_color=MUTED,
+            )
+            self.after(250, self._poll_generate)
+            return
+
+        self._job_proc = None
+        result_path = self._job_result
+        output = self._job_output
+        payload: dict = {}
+        if result_path and result_path.is_file():
+            try:
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+            except Exception:
+                payload = {}
+        if not payload.get("ok"):
+            extra = ""
+            try:
+                if proc.stderr:
+                    extra = proc.stderr.read().decode("utf-8", errors="replace")[-400:]
+            except Exception:
+                extra = ""
+            message = payload.get("error") or f"Generate stopped unexpectedly (code {code})."
+            if extra:
+                message = f"{message}\n{extra}"
+            title = payload.get("title") or "Could not fill document"
+            self._on_generate_fail(RuntimeError(message), title)
+            return
+        if output is None:
+            self._on_generate_fail(RuntimeError("Generate finished but the output path was lost."), "Unexpected error")
+            return
+        self._on_generate_ok(
+            output,
+            payload.get("replacements") or {},
+            int(payload.get("hits") or 0),
+        )
 
     def _on_generate_fail(self, exc: Exception, title: str) -> None:
         self._set_generating(False)
@@ -1430,16 +1631,20 @@ class App(ctk.CTk):
         self.preview_docx = output
         self._set_generating(False)
         self._set_step(2)
-        self.ready_badge.configure(text="●  Complete", text_color=OK)
-        try:
-            self._load_preview_pages(output)
-        except Exception:
-            self._set_preview_message("Saved the document. Click Preview update to refresh the page view.")
+        self.ready_badge.configure(text="●  Complete", text_color=OK, font=font_h(12))
+        saved = output.is_file()
+        if saved:
+            self._set_preview_message(
+                f"Saved {output.name} in Friendlyfill Creations. Click Update Preview to see pages (Office may take a while)."
+            )
+        else:
+            self._set_preview_message("Generate finished but the output file was not found.")
         found = "placeholder" if hits == 1 else "placeholders"
         preview = "   ".join(f"{k} → {v}" for k, v in replacements.items())
+        where = str(output)
         self.status.configure(
-            text=f"Saved {output.name}. Filled {hits} {found}.\n{preview}",
-            text_color=OK,
+            text=f"Saved {output.name} ({hits} {found}).\n{where}\n{preview}",
+            text_color=OK if saved else ERR,
         )
 
     def _open_document(self) -> None:
@@ -1450,11 +1655,9 @@ class App(ctk.CTk):
             self.status.configure(text="Preview update or Generate first.", text_color=ERR)
 
     def _open_folder(self) -> None:
-        target = self.last_output or self.preview_docx or self.output_path
-        if target:
-            os.startfile(Path(target).parent)  # noqa: S606
-        else:
-            self.status.configure(text="Preview update or Generate first.", text_color=ERR)
+        target = self.last_output or self.output_path
+        folder = Path(target).parent if target else creations_dir()
+        os.startfile(folder)  # noqa: S606
 
 
 if __name__ == "__main__":

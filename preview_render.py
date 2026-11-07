@@ -20,7 +20,7 @@ def fill_preview_document(
     PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
     mappings = load_mappings(mappings_path)
     job = (mappings.get("job_type") or "word").lower()
-    suffix = { "word": ".docx", "excel": ".xlsx", "pdf": ".pdf" }.get(job, template_path.suffix)
+    suffix = {"word": ".docx", "excel": ".xlsx", "pdf": ".pdf", "slides": ".pptx"}.get(job, template_path.suffix)
     dest = PREVIEW_DIR / f"preview-filled{suffix}"
     replacements, hits = generate(excel_path, template_path, dest, mappings_path)
     return dest, replacements, hits
@@ -154,12 +154,38 @@ def render_pdf_pages(pdf_path: Path, scale: float = 1.6) -> list[Image.Image]:
     return _pdf_to_images(pdf_path, scale)
 
 
+def render_pptx_to_pdf(pptx_path: Path, pdf_path: Path) -> None:
+    def open_deck(app, source: Path):
+        return app.Presentations.Open(str(source.resolve()), True, False, False)
+
+    def export(deck, dest: Path) -> None:
+        deck.SaveAs(str(dest.resolve()), 32)
+
+    _office_pdf(
+        "PowerPoint.Application",
+        open_deck,
+        export,
+        pptx_path,
+        pdf_path,
+        "Could not render a PowerPoint-accurate preview. Make sure Microsoft PowerPoint is installed.",
+    )
+
+
+def render_pptx_pages(pptx_path: Path, scale: float = 1.6) -> list[Image.Image]:
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
+    pdf_path = PREVIEW_DIR / "preview-slides.pdf"
+    render_pptx_to_pdf(pptx_path, pdf_path)
+    return _pdf_to_images(pdf_path, scale)
+
+
 def render_output_pages(path: Path) -> list[Image.Image]:
     suffix = path.suffix.lower()
     if suffix == ".docx":
         return render_docx_pages(path)
     if suffix in {".xlsx", ".xlsm"}:
         return render_xlsx_pages(path)
+    if suffix == ".pptx":
+        return render_pptx_pages(path)
     if suffix == ".pdf":
         return render_pdf_pages(path)
     from filler import FillError

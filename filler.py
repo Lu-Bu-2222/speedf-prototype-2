@@ -323,6 +323,32 @@ def _fill_document_zip(template_path: Path, output_path: Path, replacements: dic
     return hits
 
 
+def fill_presentation(template_path: Path, output_path: Path, replacements: dict[str, str]) -> int:
+    """Fill $tags inside a .pptx (same placeholder idea as Word)."""
+    if template_path.suffix.lower() != ".pptx":
+        raise FillError("Excel → Slides needs a .pptx PowerPoint template.")
+    escaped = {key: xml_escape(_xml_safe(val)) for key, val in replacements.items()}
+    hits = 0
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(template_path) as zin, zipfile.ZipFile(output_path, "w") as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            name = item.filename.replace("\\", "/")
+            if name.startswith("ppt/") and name.endswith(".xml"):
+                text = data.decode("utf-8")
+                for key in sorted(escaped, key=len, reverse=True):
+                    text, n = _replace_split_placeholder(text, key, escaped[key])
+                    hits += n
+                data = text.encode("utf-8")
+            zout.writestr(item, data)
+    if hits == 0:
+        raise FillError(
+            "No $placeholders were found in the PowerPoint template. "
+            "Put tags like $XXX in text boxes on the slides."
+        )
+    return hits
+
+
 _W_TEXT = re.compile(r"<w:t\b[^>]*>(.*?)</w:t>", re.DOTALL)
 _W_PARA = re.compile(r"</w:p>")
 
@@ -398,17 +424,30 @@ def generate(
     template_path: Path,
     output_path: Path,
     mappings_path: Path,
+    progress: Any | None = None,
 ) -> tuple[dict[str, str], int]:
+    def note(message: str) -> None:
+        if callable(progress):
+            progress(message)
+
+    note("Reading mappings")
     mappings = load_mappings(mappings_path)
     job = (mappings.get("job_type") or "word").lower()
+    note("Reading Excel and calculating mappings")
     resolved = resolve_all(excel_path, mappings)
     replacements = {key: item.text for key, item in resolved.items()}
     try:
         if job == "excel":
+            note("Writing the Excel file")
             hits = fill_workbook(template_path, output_path, resolved)
         elif job == "pdf":
+            note("Writing the PDF (Office may open in the background)")
             hits = _generate_pdf(template_path, output_path, replacements, resolved)
+        elif job == "slides":
+            note("Writing the PowerPoint file")
+            hits = fill_presentation(template_path, output_path, replacements)
         else:
+            note("Writing the Word file")
             hits = fill_document(template_path, output_path, replacements)
     except FillError:
         raise
