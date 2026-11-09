@@ -36,8 +36,22 @@ def _office_pdf(app_name: str, open_fn, export_fn, source: Path, pdf_path: Path,
     doc = None
     try:
         app = win32com.client.DispatchEx(app_name)
-        app.Visible = False
-        app.DisplayAlerts = 0
+        try:
+            app.Visible = False
+        except Exception:
+            # PowerPoint refuses to hide. Keep it minimized so preview can still export.
+            try:
+                app.Visible = True
+                app.WindowState = 2
+            except Exception:
+                pass
+        try:
+            app.DisplayAlerts = 0
+        except Exception:
+            try:
+                app.DisplayAlerts = 1
+            except Exception:
+                pass
         try:
             app.ScreenUpdating = False
         except Exception:
@@ -55,7 +69,10 @@ def _office_pdf(app_name: str, open_fn, export_fn, source: Path, pdf_path: Path,
     finally:
         try:
             if doc is not None:
-                doc.Close(False)
+                try:
+                    doc.Close(False)
+                except Exception:
+                    doc.Close()
         except Exception:
             pass
         try:
@@ -156,10 +173,23 @@ def render_pdf_pages(pdf_path: Path, scale: float = 1.6) -> list[Image.Image]:
 
 def render_pptx_to_pdf(pptx_path: Path, pdf_path: Path) -> None:
     def open_deck(app, source: Path):
-        return app.Presentations.Open(str(source.resolve()), True, False, False)
+        try:
+            app.DisplayAlerts = 1
+        except Exception:
+            pass
+        return app.Presentations.Open(
+            str(source.resolve()),
+            ReadOnly=True,
+            Untitled=False,
+            WithWindow=False,
+        )
 
     def export(deck, dest: Path) -> None:
-        deck.SaveAs(str(dest.resolve()), 32)
+        target = str(dest.resolve())
+        try:
+            deck.ExportAsFixedFormat(target, 2)
+        except Exception:
+            deck.SaveAs(target, 32)
 
     _office_pdf(
         "PowerPoint.Application",

@@ -1,3 +1,4 @@
+# Installed by FriendlyFill-Beta.bat on first launch. Keep in sync with pyproject.toml.
 openpyxl>=3.1.5
 python-docx>=1.1.2
 customtkinter>=5.2.2
@@ -5,3 +6,4 @@ pillow>=10.0.0
 pypdfium2>=4.30.0
 pywin32>=306
 pypdf>=5.0.0
+pymupdf>=1.24.0

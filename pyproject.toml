@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "friendlyfill-beta"
+version = "0.9.0"
+description = "Fill Word, Excel, PDF, and PowerPoint documents from an Excel workbook."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "openpyxl>=3.1.5",
+  "python-docx>=1.1.2",
+  "customtkinter>=5.2.2",
+  "pillow>=10.0.0",
+  "pypdfium2>=4.30.0",
+  "pywin32>=306",
+  "pypdf>=5.0.0",
+  "pymupdf>=1.24.0",
+]
+
+[tool.setuptools]
+py-modules = [
+  "app",
+  "excel_calc",
+  "filler",
+  "job_worker",
+  "preview_render",
+  "query_engine",
+]

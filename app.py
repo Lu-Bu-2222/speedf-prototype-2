@@ -15,9 +15,106 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog
 
 import customtkinter as ctk
+from customtkinter.windows.widgets.core_rendering.draw_engine import DrawEngine
 from openpyxl import load_workbook
 
-from filler import FillError, load_mappings, save_mappings
+# Polygon strokes keep a constant border width around rounded corners.
+# The Windows font-shape corners draw a thinner ring than the straight edges.
+DrawEngine.preferred_drawing_method = "polygon_shapes"
+
+
+def _install_uniform_borders() -> None:
+    """Paint rounded borders from a supersampled ring so corners match the straight edges."""
+    import math
+
+    from PIL import Image, ImageChops, ImageDraw, ImageTk
+
+    cache: dict[tuple, ImageTk.PhotoImage] = {}
+
+    def photo(width: int, height: int, radius: int, thickness: int, color: str) -> ImageTk.PhotoImage:
+        key = (width, height, radius, thickness, color)
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        scale = 4
+        w, h = width * scale, height * scale
+        r = max(0, min(radius * scale, min(w, h) // 2))
+        inset = max(scale, thickness * scale)
+        outer = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(outer).rounded_rectangle((0, 0, w - 1, h - 1), radius=r, fill=255)
+        inner = Image.new("L", (w, h), 0)
+        inner_r = max(0, r - inset)
+        if w - 2 * inset > 2 and h - 2 * inset > 2:
+            ImageDraw.Draw(inner).rounded_rectangle(
+                (inset, inset, w - 1 - inset, h - 1 - inset),
+                radius=inner_r,
+                fill=255,
+            )
+        mask = ImageChops.subtract(outer, inner)
+        rgb = color.lstrip("#")
+        rgba = tuple(int(rgb[i : i + 2], 16) for i in (0, 2, 4)) + (255,)
+        image = Image.new("RGBA", (w, h), rgba)
+        image.putalpha(mask)
+        image = image.resize((width, height), Image.Resampling.BOX)
+        # Keep partial corner pixels fully opaque so the curve stays as dark as the straight edges.
+        solid = []
+        for red, green, blue, alpha in image.getdata():
+            if alpha >= 48:
+                solid.append((red, green, blue, 255))
+            else:
+                solid.append((0, 0, 0, 0))
+        image.putdata(solid)
+        item = ImageTk.PhotoImage(image)
+        cache[key] = item
+        return item
+
+    def paint(widget) -> None:
+        thickness_raw = getattr(widget, "_border_width", 0) or 0
+        canvas = getattr(widget, "_canvas", None)
+        if canvas is None or thickness_raw <= 0:
+            return
+        try:
+            width = math.floor(widget._apply_widget_scaling(widget._current_width) / 2) * 2
+            height = math.floor(widget._apply_widget_scaling(widget._current_height) / 2) * 2
+            radius = int(round(widget._apply_widget_scaling(widget._corner_radius or 0)))
+            thickness = max(1, int(round(widget._apply_widget_scaling(thickness_raw))))
+            color = widget._apply_appearance_mode(widget._border_color)
+        except Exception:
+            return
+        if width < 4 or height < 4 or not isinstance(color, str) or not color.startswith("#") or len(color) < 7:
+            return
+        image = photo(width, height, radius, thickness, color[:7])
+        canvas.delete("uniform_border")
+        canvas.delete("border_parts")
+        try:
+            canvas.create_image(0, 0, image=image, anchor="nw", tags="uniform_border")
+        except tk.TclError:
+            cache.clear()
+            image = photo(width, height, radius, thickness, color[:7])
+            canvas.create_image(0, 0, image=image, anchor="nw", tags="uniform_border")
+        widget._uniform_border_ref = image
+
+    def wrap(cls) -> None:
+        original = cls._draw
+
+        def _draw(self, no_color_updates: bool = False, _original=original) -> None:
+            _original(self, no_color_updates)
+            paint(self)
+
+        cls._draw = _draw
+
+    from customtkinter.windows.widgets.ctk_button import CTkButton
+    from customtkinter.windows.widgets.ctk_entry import CTkEntry
+    from customtkinter.windows.widgets.ctk_frame import CTkFrame
+    from customtkinter.windows.widgets.ctk_textbox import CTkTextbox
+
+    for cls in (CTkFrame, CTkButton, CTkEntry, CTkTextbox):
+        wrap(cls)
+
+
+_install_uniform_borders()
+
+from filler import FillError, load_decimals, load_mappings, save_decimals, save_mappings
 from preview_render import fill_preview_document, render_output_pages
 
 ROOT = Path(__file__).resolve().parent
@@ -27,7 +124,7 @@ ASSETS = ROOT / "assets"
 FONT_DIR = ASSETS / "fonts"
 
 BG = "#F4F4F5"
-HEADER = "#0B1F33"
+HEADER = "#101F34"
 NAVY = "#09090B"
 BLUE = "#18181B"
 BLUE_SOFT = "#FAFAFA"
@@ -272,8 +369,12 @@ class FileCard(ctk.CTkFrame):
         self.browse_command = browse_command
         self.clear_command = clear_command
         self.empty_hint = "No file selected"
-        self.grid_columnconfigure(1, minsize=160, weight=0)
-        self.grid_columnconfigure(2, weight=1)
+        # Fixed columns so the filename chip stays the same width for every job and after a file is chosen.
+        self.grid_columnconfigure(0, minsize=42, weight=0)
+        self.grid_columnconfigure(1, minsize=188, weight=0)
+        self.grid_columnconfigure(2, minsize=280, weight=1)
+        self.grid_columnconfigure(3, minsize=84, weight=0)
+        self.grid_columnconfigure(4, minsize=76, weight=0)
 
         self.badge = ctk.CTkLabel(
             self,
@@ -287,8 +388,8 @@ class FileCard(ctk.CTkFrame):
         )
         self.badge.grid(row=0, column=0, padx=(8, 6), pady=4)
 
-        titles = ctk.CTkFrame(self, fg_color="transparent", width=160, height=30)
-        titles.grid(row=0, column=1, sticky="nsw", pady=4)
+        titles = tk.Frame(self, width=188, height=36, bg=WHITE, bd=0, highlightthickness=0)
+        titles.grid(row=0, column=1, sticky="w", pady=4)
         titles.pack_propagate(False)
         self.title_label = ctk.CTkLabel(
             titles,
@@ -297,7 +398,6 @@ class FileCard(ctk.CTkFrame):
             font=font_h(14),
             anchor="w",
             height=16,
-            width=160,
         )
         self.title_label.pack(anchor="w", pady=0)
         self.subtitle_label = ctk.CTkLabel(
@@ -307,23 +407,23 @@ class FileCard(ctk.CTkFrame):
             font=font_b(10),
             anchor="w",
             height=13,
-            width=160,
         )
         self.subtitle_label.pack(anchor="w", pady=0)
 
-        chip = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=8, border_width=BORDER_W, border_color=BORDER)
-        chip.grid(row=0, column=2, sticky="ew", padx=6, pady=6)
-        chip.grid_columnconfigure(0, weight=1)
+        self.chip = ctk.CTkFrame(self, fg_color=WHITE, corner_radius=8, border_width=BORDER_W, border_color=BORDER)
+        self.chip.grid(row=0, column=2, sticky="nsew", padx=6, pady=6)
+        self.chip.grid_columnconfigure(0, weight=1)
         self.filename = ctk.CTkLabel(
-            chip,
+            self.chip,
             text=self.empty_hint,
             text_color=MUTED,
             font=ctk.CTkFont(size=12),
             anchor="w",
+            width=180,
         )
         self.filename.grid(row=0, column=0, sticky="ew", padx=(8, 4), pady=5)
         self.clear_btn = ctk.CTkButton(
-            chip,
+            self.chip,
             text="✕",
             width=22,
             height=22,
@@ -349,23 +449,25 @@ class FileCard(ctk.CTkFrame):
             command=self.browse_command,
         ).grid(row=0, column=3, padx=(0, 6), pady=6)
 
+        status_slot = tk.Frame(self, width=76, height=36, bg=WHITE, bd=0, highlightthickness=0)
+        status_slot.grid(row=0, column=4, padx=(0, 8), pady=4, sticky="e")
+        status_slot.pack_propagate(False)
         self.status = ctk.CTkLabel(
-            self,
+            status_slot,
             text="",
-            text_color=MUTED,
+            text_color=OK,
             font=ctk.CTkFont(size=11),
             anchor="e",
-            width=64,
         )
-        self.status.grid(row=0, column=4, padx=(0, 8), pady=4, sticky="e")
+        self.status.pack(fill="both", expand=True)
 
     def set_file(self, path: Path | None, detail: str | None = None) -> None:
         if path is None:
             self.filename.configure(text=self.empty_hint, text_color=MUTED)
             self.status.configure(text="", text_color=MUTED)
             return
-        self.filename.configure(text=_shorten(path.name, 28), text_color=NAVY)
-        self.status.configure(text=detail or "Loaded", text_color=OK)
+        self.filename.configure(text=_shorten(path.name, 36), text_color=NAVY)
+        self.status.configure(text="Loaded", text_color=OK)
 
     def set_labels(self, icon: str, icon_color: str, title: str, subtitle: str) -> None:
         self.badge.configure(text=icon, fg_color=icon_color, image="")
@@ -464,13 +566,7 @@ class FilterRow(ctk.CTkFrame):
 
 class MappingRow(ctk.CTkFrame):
     def __init__(self, master, index: int, key: str, spec: dict, on_delete) -> None:
-        super().__init__(
-            master,
-            fg_color=WHITE,
-            corner_radius=10,
-            border_width=BORDER_W,
-            border_color=BORDER,
-        )
+        super().__init__(master, fg_color="transparent", corner_radius=0, border_width=0)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
@@ -742,7 +838,7 @@ class App(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("FriendlyFill")
-        self.geometry("1320x820")
+        self.geometry("1860x820")
         self.minsize(1140, 700)
         self.configure(fg_color=BG)
         ico = ASSETS / "ff.ico"
@@ -765,8 +861,8 @@ class App(ctk.CTk):
         self.preview_docx: Path | None = None
         self._preview_ctk_image = None
 
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_columnconfigure(1, weight=1)
+        self.grid_columnconfigure(0, weight=1, uniform="pane")
+        self.grid_columnconfigure(1, weight=1, uniform="pane")
         self.grid_rowconfigure(1, weight=1)
         self._spin_job = None
         self._generating = False
@@ -789,24 +885,73 @@ class App(ctk.CTk):
 
     def _build_menubar(self) -> None:
         menubar = tk.Menu(self)
-        for name in ("File", "Edit", "View", "Help"):
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="Coming soon…", state="disabled")
+        menubar.add_cascade(label="File", menu=file_menu)
+        settings = tk.Menu(menubar, tearoff=0)
+        self._decimals_var = tk.IntVar(value=load_decimals())
+        settings.add_radiobutton(
+            label="0 decimal places",
+            variable=self._decimals_var,
+            value=0,
+            command=self._save_decimal_setting,
+        )
+        settings.add_radiobutton(
+            label="1 decimal place",
+            variable=self._decimals_var,
+            value=1,
+            command=self._save_decimal_setting,
+        )
+        settings.add_radiobutton(
+            label="2 decimal places",
+            variable=self._decimals_var,
+            value=2,
+            command=self._save_decimal_setting,
+        )
+        menubar.add_cascade(label="Settings", menu=settings)
+        for name in ("View", "Help"):
             menu = tk.Menu(menubar, tearoff=0)
             menu.add_command(label="Coming soon…", state="disabled")
             menubar.add_cascade(label=name, menu=menu)
         self.configure(menu=menubar)
 
+    def _save_decimal_setting(self) -> None:
+        decimals = int(self._decimals_var.get())
+        save_decimals(decimals)
+        label = "decimal place" if decimals == 1 else "decimal places"
+        self.status.configure(text=f"Numbers will round to {decimals} {label}.", text_color=MUTED)
+
+    def _ribbon_photo(self, name: str, height: int):
+        from PIL import Image, ImageTk
+
+        raw = self._ribbon_source.get(name)
+        if raw is None:
+            raw = Image.open(ASSETS / name).convert("RGBA")
+            self._ribbon_source[name] = raw
+        width = max(1, round(raw.width * (height / raw.height)))
+        resized = raw.resize((width, height), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(resized)
+        self._ribbon_refs.append(photo)
+        return photo, width
+
     def _build_header(self) -> None:
         header = ctk.CTkFrame(self, fg_color=HEADER, corner_radius=0, height=64)
+        self.header = header
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
         header.grid_columnconfigure(3, weight=1)
         header.grid_propagate(False)
+        self._ribbon_refs: list = []
+        self._ribbon_source: dict = {}
+        self._ribbon_h = 0
+        ribbon_h = 64
 
-        left = tk.Canvas(header, width=40, height=64, highlightthickness=0, bd=0, bg=HEADER)
-        left.grid(row=0, column=0, sticky="nsw")
-        left.create_polygon(0, 32, 26, 8, 26, 56, fill="#2F6BFF", outline="")
-        left.create_polygon(8, 22, 8, 42, 40, 32, fill="#2F9B55", outline="")
+        left_photo, _left_w = self._ribbon_photo("ribbon-left.png", ribbon_h)
+        self._ribbon_left = tk.Label(header, image=left_photo, bg=HEADER, bd=0, padx=0, pady=0)
+        self._ribbon_left._ribbon_name = "ribbon-left.png"
+        self._ribbon_left.grid(row=0, column=0, sticky="w")
 
         brand = ctk.CTkFrame(header, fg_color="transparent")
+        self._brand = brand
         brand.grid(row=0, column=1, sticky="w", padx=(6, 10))
         mark_path = ASSETS / "ff-mark.png"
         if mark_path.is_file():
@@ -827,12 +972,13 @@ class App(ctk.CTk):
         self.job_menu.grid(row=0, column=2, padx=(8, 4))
         self.job_menu.set("Excel → Word")
 
-        mid = tk.Canvas(header, width=96, height=64, highlightthickness=0, bd=0, bg=HEADER)
-        mid.grid(row=0, column=3, sticky="e")
-        mid.create_polygon(6, 16, 6, 48, 42, 32, fill="#2F9B55", outline="")
-        mid.create_polygon(52, 16, 52, 48, 88, 32, fill="#F59E0B", outline="")
+        plays_photo, _plays_w = self._ribbon_photo("ribbon-plays.png", ribbon_h)
+        self._ribbon_plays = tk.Label(header, image=plays_photo, bg=HEADER, bd=0, padx=0, pady=0)
+        self._ribbon_plays._ribbon_name = "ribbon-plays.png"
+        self._ribbon_plays.grid(row=0, column=3, sticky="e", padx=(8, 8))
 
         steps = ctk.CTkFrame(header, fg_color="transparent")
+        self._steps = steps
         steps.grid(row=0, column=4, sticky="e", padx=(4, 4))
         self.step_pills: list[tuple[ctk.CTkLabel, ctk.CTkLabel]] = []
         labels = ["Select files", "Generate", "Complete"]
@@ -854,12 +1000,32 @@ class App(ctk.CTk):
             caption.pack(side="left")
             self.step_pills.append((num, caption))
 
-        right = tk.Canvas(header, width=120, height=64, highlightthickness=0, bd=0, bg=HEADER)
-        right.grid(row=0, column=5, sticky="nse")
-        right.create_polygon(6, 18, 6, 46, 38, 32, fill="#2F9B55", outline="")
-        right.create_polygon(34, 8, 62, 8, 48, 36, fill="#E11D48", outline="")
-        right.create_polygon(86, 10, 86, 40, 54, 25, fill="#2563EB", outline="")
-        right.create_polygon(78, 22, 78, 52, 114, 37, fill="#F59E0B", outline="")
+        right_photo, _right_w = self._ribbon_photo("ribbon-right.png", ribbon_h)
+        self._ribbon_right = tk.Label(header, image=right_photo, bg=HEADER, bd=0, padx=0, pady=0)
+        self._ribbon_right._ribbon_name = "ribbon-right.png"
+        self._ribbon_right.grid(row=0, column=5, sticky="e")
+        header.bind("<Configure>", self._layout_ribbon)
+
+    def _layout_ribbon(self, _event=None) -> None:
+        width = self.header.winfo_width()
+        if width < 400:
+            return
+        text = self._brand.winfo_reqwidth() + self.job_menu.winfo_reqwidth() + self._steps.winfo_reqwidth() + 28
+        remain = max(24, width - text)
+        labels = (self._ribbon_left, self._ribbon_plays, self._ribbon_right)
+        aspects = []
+        for label in labels:
+            source = self._ribbon_source[label._ribbon_name]
+            aspects.append(source.width / source.height)
+        height = int(max(8, min(64, remain / sum(aspects))))
+        if height == self._ribbon_h:
+            return
+        self._ribbon_h = height
+        self._ribbon_refs.clear()
+        for label in labels:
+            photo, _photo_w = self._ribbon_photo(label._ribbon_name, height)
+            label.configure(image=photo)
+            label.image = photo
 
     def _set_step(self, index: int) -> None:
         for i, (num, caption) in enumerate(self.step_pills):
@@ -869,6 +1035,42 @@ class App(ctk.CTk):
                 text_color=HEADER if active else RIBBON_MUTED,
             )
             caption.configure(text_color=WHITE if active else RIBBON_MUTED)
+
+    def _calm_scroll(self, scroll: ctk.CTkScrollableFrame) -> None:
+        """Stop the scrollbar from forcing a full redraw on every drag step."""
+        canvas = scroll._parent_canvas
+        bar = scroll._scrollbar
+        state = {"w": None, "bbox": None}
+
+        def fit(event):
+            width = int(event.width)
+            if state["w"] is not None and abs(width - state["w"]) <= 2:
+                return
+            state["w"] = width
+            canvas.itemconfigure(scroll._create_window_id, width=width)
+
+        def region(_event=None):
+            bbox = canvas.bbox("all")
+            if not bbox or bbox == state["bbox"]:
+                return
+            state["bbox"] = bbox
+            view = canvas.yview()
+            canvas.configure(scrollregion=bbox)
+            if view != (0.0, 1.0):
+                canvas.yview_moveto(view[0])
+
+        canvas.bind("<Configure>", fit)
+        scroll.bind("<Configure>", region)
+
+        def draw(no_color_updates: bool = False) -> None:
+            idle = bar._canvas.update_idletasks
+            bar._canvas.update_idletasks = lambda: None
+            try:
+                type(bar)._draw(bar, no_color_updates)
+            finally:
+                bar._canvas.update_idletasks = idle
+
+        bar._draw = draw
 
     def _build_left(self) -> None:
         left = ctk.CTkFrame(self, fg_color="transparent")
@@ -918,10 +1120,12 @@ class App(ctk.CTk):
         ).pack(anchor="w")
         self.mapping_hint = ctk.CTkLabel(
             titles,
-            text="Map placeholders, cells, formulas, or filter → sum queries.",
+            text="Map placeholders to cells, formulas, or filter -> sum queries then click generate to replace all at once.",
             text_color=MUTED,
             font=font_b(12),
             anchor="w",
+            wraplength=520,
+            justify="left",
         )
         self.mapping_hint.pack(anchor="w")
 
@@ -976,6 +1180,7 @@ class App(ctk.CTk):
         self.mapping_list.grid(row=2, column=0, sticky="nsew", padx=8, pady=(2, 2))
         self.mapping_list.grid_columnconfigure(0, weight=1)
         self.mapping_list.grid_columnconfigure(1, weight=1)
+        self._calm_scroll(self.mapping_list)
 
         foot = ctk.CTkFrame(mapping_box, fg_color="transparent")
         foot.grid(row=3, column=0, sticky="ew", padx=12, pady=(4, 10))
@@ -1135,6 +1340,7 @@ class App(ctk.CTk):
         self.preview_scroll = ctk.CTkScrollableFrame(paper, fg_color=WHITE)
         self.preview_scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
         self.preview_scroll.grid_columnconfigure(0, weight=1)
+        self._calm_scroll(self.preview_scroll)
 
         self.preview_image_label = ctk.CTkLabel(
             self.preview_scroll,
@@ -1235,15 +1441,21 @@ class App(ctk.CTk):
         elif job == "pdf":
             self.word_box.set_labels("P", "#B91C1C", "PDF Template", "Fillable PDF or Word/Excel")
             if self.mapping_hint:
-                self.mapping_hint.configure(text="PDF form fields should match $EE or EE. Word/Excel templates are printed to PDF.")
+                self.mapping_hint.configure(
+                    text="Map placeholders to cells, formulas, or filter -> sum queries then click generate to replace all at once."
+                )
         elif job == "slides":
             self.word_box.set_labels("S", "#C43E1C", "PowerPoint Template", "Slides to fill")
             if self.mapping_hint:
-                self.mapping_hint.configure(text="Put $tags in text boxes on the slides, then map them like Word.")
+                self.mapping_hint.configure(
+                    text="Map placeholders to cells, formulas, or filter -> sum queries then click generate to replace all at once."
+                )
         else:
             self.word_box.set_labels("W", "#2B579A", "Word Template", "Template to fill")
             if self.mapping_hint:
-                self.mapping_hint.configure(text="Map placeholders, cells, formulas, or filter → sum queries.")
+                self.mapping_hint.configure(
+                    text="Map placeholders to cells, formulas, or filter -> sum queries then click generate to replace all at once."
+                )
         for row in self.mapping_rows:
             row.set_dest_visible(job == "excel")
 
@@ -1462,8 +1674,9 @@ class App(ctk.CTk):
         if not path:
             return
         self.excel_path = Path(path)
-        self.excel_box.set_file(self.excel_path, self._excel_detail(self.excel_path))
-        self.status.configure(text="Excel selected.", text_color=MUTED)
+        detail = self._excel_detail(self.excel_path)
+        self.excel_box.set_file(self.excel_path, "Loaded")
+        self.status.configure(text=f"Excel selected. {detail}", text_color=MUTED)
         self._refresh_ready()
 
     def _clear_excel(self) -> None:
@@ -1660,7 +1873,7 @@ class App(ctk.CTk):
         os.startfile(folder)  # noqa: S606
 
 
-if __name__ == "__main__":
+def main() -> None:
     if sys.platform == "win32":
         try:
             from ctypes import windll
@@ -1669,3 +1882,7 @@ if __name__ == "__main__":
         except Exception:
             pass
     App().mainloop()
+
+
+if __name__ == "__main__":
+    main()

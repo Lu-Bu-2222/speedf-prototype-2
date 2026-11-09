@@ -18,6 +18,7 @@ from docx.oxml.ns import qn
 from lxml import etree
 from openpyxl import load_workbook
 
+from excel_calc import ExcelCalcError, ExcelFormulaSession
 from query_engine import QueryError, run_query
 
 ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -74,6 +75,8 @@ CELL_REF = re.compile(
     r"(?:(?:'([^']+)'|([A-Za-z0-9_][A-Za-z0-9_. ]*))!)?([A-Za-z]+[0-9]+)\b"
 )
 SAFE_EXPR = re.compile(r"^[\d\.\s\+\-\*/\(\)]+$")
+_SUM_CALL = re.compile(r"\bSUM\s*\(([^()]*)\)", re.IGNORECASE)
+SETTINGS_PATH = Path(__file__).resolve().parent / "settings.json"
 
 
 class FillError(Exception):
@@ -86,6 +89,21 @@ class Resolved:
     raw: Any
     dest: str | None = None
     warning: str | None = None
+    number_format: str | None = None
+
+
+def load_decimals() -> int:
+    try:
+        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        value = int(data.get("decimals", 2))
+    except Exception:
+        value = 2
+    return value if value in (0, 1, 2) else 2
+
+
+def save_decimals(decimals: int) -> None:
+    decimals = decimals if decimals in (0, 1, 2) else 2
+    SETTINGS_PATH.write_text(json.dumps({"decimals": decimals}, indent=2) + "\n", encoding="utf-8")
 
 
 def load_mappings(path: Path) -> dict[str, Any]:
@@ -144,7 +162,68 @@ def _cell_number(wb, default_sheet: Any, ref: str) -> float:
         raise FillError(f"Cell {label} is not a number (got {value!r}).") from exc
 
 
+def _strip_abs(ref: str) -> str:
+    return ref.replace("$", "")
+
+
+def _sum_range(ws, start: str, end: str) -> float:
+    from openpyxl.utils import range_boundaries
+
+    min_col, min_row, max_col, max_row = range_boundaries(f"{_strip_abs(start)}:{_strip_abs(end)}")
+    total = 0.0
+    for row in ws.iter_rows(
+        min_row=min_row,
+        max_row=max_row,
+        min_col=min_col,
+        max_col=max_col,
+        values_only=True,
+    ):
+        for value in row:
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, (int, float)):
+                total += float(value)
+    return total
+
+
+def _sum_token(wb, default_sheet: Any, token: str) -> float:
+    token = token.strip()
+    sheet_name = None
+    body = token
+    if "!" in token:
+        sheet_part, body = token.rsplit("!", 1)
+        sheet_name = sheet_part.strip().strip("'")
+        body = body.strip()
+    ws = _worksheet(wb, sheet_name if sheet_name else default_sheet)
+    if ":" in body:
+        left, right = body.split(":", 1)
+        return _sum_range(ws, left.strip(), right.strip())
+    ref = body if sheet_name is None else f"{sheet_name}!{body}"
+    return _cell_number(wb, default_sheet, _strip_abs(ref))
+
+
+def _expand_sum(wb, default_sheet: Any, expression: str) -> str:
+    while True:
+        match = _SUM_CALL.search(expression)
+        if not match:
+            return expression
+        inside = match.group(1)
+        if not inside.strip():
+            raise FillError("SUM() needs a range or cells, for example SUM(A1:A10).")
+        total = 0.0
+        for part in inside.split(","):
+            part = part.strip()
+            if part:
+                total += _sum_token(wb, default_sheet, part)
+        expression = expression[: match.start()] + repr(float(total)) + expression[match.end() :]
+
+
 def _eval_expression(wb, default_sheet: Any, expression: str) -> float:
+    expression = expression.strip()
+    if expression.startswith("="):
+        expression = expression[1:].strip()
+    expression = _expand_sum(wb, default_sheet, expression)
+
     def replace_ref(match: re.Match[str]) -> str:
         token = match.group(0)
         return repr(_cell_number(wb, default_sheet, token))
@@ -166,13 +245,32 @@ def _eval_expression(wb, default_sheet: Any, expression: str) -> float:
     return float(result)
 
 
-def format_value(value: Any, kind: str) -> str:
+def _number_format(kind: str, decimals: int) -> str | None:
     if kind == "currency":
-        return f"${value:,.2f}"
-    if kind == "number":
-        if float(value).is_integer():
-            return str(int(value))
-        return f"{value:,.4f}".rstrip("0").rstrip(".")
+        pattern = '"$"#,##0'
+    elif kind == "number":
+        pattern = "#,##0"
+    else:
+        return None
+    if decimals:
+        return pattern + "." + ("0" * decimals)
+    return pattern
+
+
+def format_value(value: Any, kind: str, decimals: int | None = None) -> str:
+    if decimals is None:
+        decimals = load_decimals()
+    if decimals not in (0, 1, 2):
+        decimals = 2
+    if kind in {"currency", "number"}:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return str(value)
+        if kind == "currency":
+            body = f"{abs(number):,.{decimals}f}"
+            return f"-${body}" if number < 0 else f"${body}"
+        return f"{number:,.{decimals}f}"
     return str(value)
 
 
@@ -191,24 +289,56 @@ def resolve_all(excel_path: Path, mappings: dict[str, Any]) -> dict[str, Resolve
                 "In Excel use File → Save As a new .xlsx, or copy the needed sheets into a blank workbook."
             ) from exc
         raise FillError(f"Could not open Excel file: {exc}") from exc
+    formula_session = None
+    formula_start_error: Exception | None = None
+    placeholders = mappings.get("placeholders") or {}
+    if any(isinstance(spec, dict) and spec.get("type") == "formula" for spec in placeholders.values()):
+        try:
+            formula_session = ExcelFormulaSession(excel_path)
+        except Exception as exc:
+            formula_start_error = exc
     try:
         out: dict[str, Resolved] = {}
+        decimals = load_decimals()
         for placeholder, spec in mappings["placeholders"].items():
             kind = spec.get("type", "cell")
             fmt = spec.get("format", "plain")
             sheet = spec.get("sheet", default_sheet)
             dest = (spec.get("dest") or "").strip() or None
             warning = None
+            number_format = _number_format(fmt, decimals)
             if kind == "cell":
                 value = _cell_number(wb, sheet, spec["cell"])
             elif kind == "formula":
-                value = _eval_expression(wb, sheet, spec["expression"])
+                expression = spec.get("expression", "")
+                if formula_session is not None:
+                    try:
+                        text, value = formula_session.calculate(sheet, expression, fmt, decimals)
+                    except ExcelCalcError as exc:
+                        raise FillError(str(exc)) from exc
+                else:
+                    try:
+                        value = _eval_expression(wb, sheet, expression)
+                    except FillError as exc:
+                        extra = ""
+                        if formula_start_error is not None:
+                            extra = f" Microsoft Excel could not calculate it ({formula_start_error})."
+                        raise FillError(str(exc) + extra) from exc
+                    text = format_value(value, fmt, decimals)
+                out[placeholder] = Resolved(
+                    text=_xml_safe(text),
+                    raw=value,
+                    dest=dest,
+                    warning=warning,
+                    number_format=number_format,
+                )
+                continue
             elif kind == "text":
                 sheet_name, cell = _split_ref(spec["cell"])
                 ws = _worksheet(wb, sheet_name if sheet_name else sheet)
                 raw = ws[cell].value
                 text = "" if raw is None else _xml_safe(str(raw))
-                out[placeholder] = Resolved(text=text, raw=raw, dest=dest)
+                out[placeholder] = Resolved(text=text, raw=raw, dest=dest, number_format=number_format)
                 continue
             elif kind == "query":
                 try:
@@ -221,14 +351,19 @@ def resolve_all(excel_path: Path, mappings: dict[str, Any]) -> dict[str, Resolve
             else:
                 raise FillError(f"Unknown mapping type {kind!r} for {placeholder}.")
             out[placeholder] = Resolved(
-                text=_xml_safe(format_value(value, fmt)),
+                text=_xml_safe(format_value(value, fmt, decimals)),
                 raw=value,
                 dest=dest,
                 warning=warning,
+                number_format=number_format,
             )
         return out
     finally:
-        wb.close()
+        try:
+            wb.close()
+        finally:
+            if formula_session is not None:
+                formula_session.close()
 
 
 def _replace_text(text: str, replacements: dict[str, str]) -> str:
@@ -238,16 +373,80 @@ def _replace_text(text: str, replacements: dict[str, str]) -> str:
     return text
 
 
-def _set_element_text(element, text: str) -> None:
-    """Replace all w:t nodes in a paragraph/cell element with a single string."""
-    texts = element.findall(".//" + qn("w:t"))
-    if not texts:
-        return
-    texts[0].text = text
-    if texts[0].get(qn("xml:space")) is None and (text.startswith(" ") or text.endswith(" ")):
-        texts[0].set(qn("xml:space"), "preserve")
-    for extra in texts[1:]:
-        extra.text = ""
+def _apply_replacements_to_nodes(texts: list[str], replacements: dict[str, str]) -> tuple[list[str], int]:
+    """Replace placeholders without moving text into a different run.
+
+    Putting the whole paragraph into the first run makes that run's bold/italic
+    apply to text that was not bold before.
+    """
+    full = "".join(texts)
+    if not full or not replacements:
+        return texts, 0
+    spans: list[tuple[int, int, str]] = []
+    occupied = bytearray(len(full))
+    for key in sorted(replacements, key=len, reverse=True):
+        if not key:
+            continue
+        start = 0
+        while True:
+            idx = full.find(key, start)
+            if idx < 0:
+                break
+            end = idx + len(key)
+            if not any(occupied[idx:end]):
+                spans.append((idx, end, replacements[key]))
+                occupied[idx:end] = b"\x01" * (end - idx)
+            start = end
+    if not spans:
+        return texts, 0
+    spans.sort()
+    ranges: list[tuple[int, int]] = []
+    cursor = 0
+    for text in texts:
+        ranges.append((cursor, cursor + len(text)))
+        cursor += len(text)
+
+    def node_index(pos: int) -> int:
+        for index, (start, end) in enumerate(ranges):
+            if start <= pos < end:
+                return index
+        return max(len(ranges) - 1, 0)
+
+    parts: list[list[str]] = [[] for _ in texts]
+    pos = 0
+    span_i = 0
+    length = len(full)
+    while pos < length:
+        if span_i < len(spans) and pos == spans[span_i][0]:
+            start, end, value = spans[span_i]
+            parts[node_index(start)].append(value)
+            pos = end
+            span_i += 1
+            continue
+        owner = node_index(pos)
+        node_end = ranges[owner][1]
+        next_span = spans[span_i][0] if span_i < len(spans) else length
+        end = min(node_end, next_span)
+        if end <= pos:
+            end = pos + 1
+        parts[owner].append(full[pos:end])
+        pos = end
+    return ["".join(item) for item in parts], len(spans)
+
+
+def _replace_in_element(element, replacements: dict[str, str]) -> int:
+    nodes = element.findall(".//" + qn("w:t"))
+    if not nodes:
+        return 0
+    updated, hits = _apply_replacements_to_nodes([node.text or "" for node in nodes], replacements)
+    if not hits:
+        return 0
+    for node, text in zip(nodes, updated):
+        node.text = text
+        if text[:1] == " " or (text and text[-1] == " "):
+            if node.get(qn("xml:space")) is None:
+                node.set(qn("xml:space"), "preserve")
+    return hits
 
 
 def _walk_paragraphs(document: Document):
@@ -271,12 +470,26 @@ def fill_document(template_path: Path, output_path: Path, replacements: dict[str
     try:
         document = Document(str(template_path))
         hits = 0
-        for paragraph in _walk_paragraphs(document):
-            original = paragraph.text
-            updated = _replace_text(original, replacements)
-            if updated != original:
-                hits += 1
-                _set_element_text(paragraph._element, updated)
+        roots = [document.element]
+        for section in document.sections:
+            for part in (
+                section.header,
+                section.first_page_header,
+                section.even_page_header,
+                section.footer,
+                section.first_page_footer,
+                section.even_page_footer,
+            ):
+                roots.append(part._element)
+        seen: set[int] = set()
+        for root in roots:
+            if id(root) in seen:
+                continue
+            seen.add(id(root))
+            for paragraph in root.findall(".//" + qn("w:p")):
+                hits += _replace_in_element(paragraph, replacements)
+        if hits == 0:
+            return _fill_document_zip(template_path, output_path, replacements)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         document.save(str(output_path))
         return hits
@@ -286,33 +499,34 @@ def fill_document(template_path: Path, output_path: Path, replacements: dict[str
         return _fill_document_zip(template_path, output_path, replacements)
 
 
-def _replace_split_placeholder(xml: str, needle: str, value: str) -> tuple[str, int]:
-    if needle in xml:
-        return xml.replace(needle, value), xml.count(needle)
-    pattern = r"(?:<[^>]+>)*".join(re.escape(ch) for ch in needle)
-    count = 0
+_OFFICE_TEXT = re.compile(r"(<((?:w|a):t)\b[^>]*>)(.*?)(</\2>)", re.DOTALL)
 
-    def repl(_match: re.Match[str]) -> str:
-        nonlocal count
-        count += 1
-        return value
 
-    return re.sub(pattern, repl, xml), count
+def _replace_office_text_xml(xml: str, replacements: dict[str, str]) -> tuple[str, int]:
+    """Replace $tags inside w:t / a:t nodes and leave the surrounding run tags alone."""
+    matches = list(_OFFICE_TEXT.finditer(xml))
+    if not matches:
+        return xml, 0
+    texts = [xml_unescape(match.group(3)) for match in matches]
+    updated, hits = _apply_replacements_to_nodes(texts, replacements)
+    if not hits:
+        return xml, 0
+    out = xml
+    for match, text in zip(reversed(matches), reversed(updated)):
+        out = out[: match.start(3)] + xml_escape(text) + out[match.end(3) :]
+    return out, hits
 
 
 def _fill_document_zip(template_path: Path, output_path: Path, replacements: dict[str, str]) -> int:
     """Fill placeholders inside the .docx zip when python-docx cannot parse the XML."""
-    escaped = {key: xml_escape(_xml_safe(val)) for key, val in replacements.items()}
     hits = 0
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(template_path) as zin, zipfile.ZipFile(output_path, "w") as zout:
         for item in zin.infolist():
             data = zin.read(item.filename)
             if item.filename.startswith("word/") and item.filename.endswith(".xml"):
-                text = data.decode("utf-8")
-                for key in sorted(escaped, key=len, reverse=True):
-                    text, n = _replace_split_placeholder(text, key, escaped[key])
-                    hits += n
+                text, n = _replace_office_text_xml(data.decode("utf-8"), replacements)
+                hits += n
                 data = text.encode("utf-8")
             zout.writestr(item, data)
     if hits == 0:
@@ -327,7 +541,6 @@ def fill_presentation(template_path: Path, output_path: Path, replacements: dict
     """Fill $tags inside a .pptx (same placeholder idea as Word)."""
     if template_path.suffix.lower() != ".pptx":
         raise FillError("Excel → Slides needs a .pptx PowerPoint template.")
-    escaped = {key: xml_escape(_xml_safe(val)) for key, val in replacements.items()}
     hits = 0
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(template_path) as zin, zipfile.ZipFile(output_path, "w") as zout:
@@ -335,10 +548,8 @@ def fill_presentation(template_path: Path, output_path: Path, replacements: dict
             data = zin.read(item.filename)
             name = item.filename.replace("\\", "/")
             if name.startswith("ppt/") and name.endswith(".xml"):
-                text = data.decode("utf-8")
-                for key in sorted(escaped, key=len, reverse=True):
-                    text, n = _replace_split_placeholder(text, key, escaped[key])
-                    hits += n
+                text, n = _replace_office_text_xml(data.decode("utf-8"), replacements)
+                hits += n
                 data = text.encode("utf-8")
             zout.writestr(item, data)
     if hits == 0:
@@ -407,6 +618,8 @@ def fill_workbook(template_path: Path, output_path: Path, resolved: dict[str, Re
             sheet_name, cell_ref = _split_ref(item.dest)
             ws = _worksheet(wb, sheet_name if sheet_name else 0)
             ws[cell_ref] = item.raw
+            if item.number_format and isinstance(item.raw, (int, float)):
+                ws[cell_ref].number_format = item.number_format
             hits += 1
         wb.save(output_path)
     finally:
@@ -488,6 +701,116 @@ def _generate_pdf(
     raise FillError("Excel → PDF needs a .pdf, .docx, or .xlsx template.")
 
 
+def _pdf_literal(text: str) -> bytes:
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    return escaped.encode("latin-1", errors="replace")
+
+
+def _replace_pdf_stream_text(writer, replacements: dict[str, str]) -> int:
+    """Replace a $tag that is stored as one piece of PDF text, keeping its font."""
+    hits = 0
+    for page in writer.pages:
+        try:
+            contents = page.get_contents()
+        except Exception:
+            contents = None
+        if contents is None:
+            continue
+        try:
+            data = contents.get_data()
+        except Exception:
+            continue
+        updated = data
+        for key in sorted(replacements, key=len, reverse=True):
+            raw = key.encode("latin-1", errors="ignore")
+            count = updated.count(raw) if raw else 0
+            if count:
+                updated = updated.replace(raw, _pdf_literal(replacements[key]))
+                hits += count
+        if updated != data:
+            contents.set_data(updated)
+    return hits
+
+
+def _replace_pdf_visible_text(path: Path, replacements: dict[str, str]) -> int:
+    """Find $tags drawn on the page and replace that text. Scanned images have no text to edit."""
+    try:
+        import pymupdf as fitz
+    except ImportError as exc:
+        raise FillError(
+            "This PDF has no matching form fields, and editable text replacement needs PyMuPDF."
+        ) from exc
+
+    def tag_rects(page, key: str) -> list:
+        found = []
+        try:
+            blocks = page.get_text("rawdict").get("blocks", [])
+        except Exception:
+            blocks = []
+        for block in blocks:
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                chars = []
+                for span in line.get("spans", []):
+                    chars.extend(span.get("chars") or [])
+                text = "".join(char.get("c", "") for char in chars)
+                start = 0
+                while True:
+                    idx = text.find(key, start)
+                    if idx < 0:
+                        break
+                    boxes = [fitz.Rect(chars[i]["bbox"]) for i in range(idx, idx + len(key))]
+                    rect = boxes[0]
+                    for box in boxes[1:]:
+                        rect |= box
+                    found.append(rect)
+                    start = idx + len(key)
+        if found:
+            return found
+        return list(page.search_for(key) or [])
+
+    document = fitz.open(str(path))
+    hits = 0
+    temp = path.with_suffix(".redraw.pdf")
+    try:
+        for page in document:
+            placed: list[tuple] = []
+            for key in sorted(replacements, key=len, reverse=True):
+                for rect in tag_rects(page, key):
+                    placed.append((rect, replacements[key]))
+                    # Inset the wipe so the white box does not erase the next letter.
+                    wipe = fitz.Rect(rect.x0, rect.y0 + 0.4, max(rect.x0 + 1, rect.x1 - 1.5), rect.y1 - 0.2)
+                    page.add_redact_annot(wipe, fill=(1, 1, 1))
+            if not placed:
+                continue
+            page.apply_redactions(images=0)
+            for rect, value in placed:
+                size = max(6, min(rect.height * 0.85, 28))
+                # Keep the new text inside the original tag so it does not cover the words beside it.
+                if value and rect.width > 1:
+                    used = fitz.get_text_length(value, fontname="helv", fontsize=size)
+                    if used > rect.width * 0.9:
+                        size = max(5, size * (rect.width * 0.9) / used)
+                page.insert_text(
+                    (rect.x0, rect.y1 - 1),
+                    value,
+                    fontsize=size,
+                    fontname="helv",
+                    color=(0, 0, 0),
+                )
+                hits += 1
+        if hits:
+            document.save(str(temp), garbage=4, deflate=True)
+    finally:
+        document.close()
+    if hits and temp.is_file():
+        temp.replace(path)
+    elif temp.is_file():
+        temp.unlink()
+    return hits
+
+
 def fill_pdf_form(template_path: Path, output_path: Path, replacements: dict[str, str]) -> int:
     try:
         from pypdf import PdfReader, PdfWriter
@@ -509,13 +832,25 @@ def fill_pdf_form(template_path: Path, output_path: Path, replacements: dict[str
         if usable:
             for page in writer.pages:
                 writer.update_page_form_field_values(page, usable, auto_regenerate=False)
+    stream_hits = _replace_pdf_stream_text(writer, replacements)
+    hits += stream_hits
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("wb") as handle:
         writer.write(handle)
+    if stream_hits == 0:
+        try:
+            hits += _replace_pdf_visible_text(output_path, replacements)
+        except FillError:
+            if hits == 0:
+                raise
+        except Exception as exc:
+            if hits == 0:
+                raise FillError(f"Could not edit the PDF text: {exc}") from exc
     if hits == 0:
         raise FillError(
-            "No matching PDF form fields. Name the fields like $EE or EE, or use Excel → Word "
-            "and pick Excel → PDF with a Word template."
+            "No matching text was found in this PDF. FriendlyFill can fill PDF form fields and "
+            "replace $tags that are real text on the page. It cannot edit a scan or a photo of a page. "
+            "Put tags like $XXX in the PDF text, or use a Word template with Excel → PDF."
         )
     return hits
 

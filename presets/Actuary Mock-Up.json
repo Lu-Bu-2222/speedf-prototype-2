@@ -1,0 +1,66 @@
+{
+  "job_type": "word",
+  "sheet": 0,
+  "placeholders": {
+    "$MEMBERMONTH": {
+      "type": "cell",
+      "format": "plain",
+      "cell": "C15"
+    },
+    "$TOTAVGMEM": {
+      "type": "formula",
+      "format": "plain",
+      "expression": "C15/12"
+    },
+    "$TOTPAID": {
+      "type": "cell",
+      "format": "currency",
+      "cell": "D15"
+    },
+    "$UNPAID": {
+      "type": "formula",
+      "format": "currency",
+      "expression": "F15"
+    },
+    "$UN/ULT": {
+      "type": "formula",
+      "format": "number",
+      "expression": "F15/E15*100"
+    },
+    "$STARTDATE": {
+      "type": "text",
+      "format": "plain",
+      "cell": "'Run Info'!C9"
+    },
+    "$ENDDATE": {
+      "type": "text",
+      "format": "plain",
+      "cell": "'Run Info'!C10"
+    },
+    "$ALLPLANM": {
+      "type": "formula",
+      "format": "plain",
+      "expression": "C12+C13+C14"
+    },
+    "$ALLPLANULT": {
+      "type": "formula",
+      "format": "currency",
+      "expression": "E12+E13+E14"
+    },
+    "$ALLPLANUN": {
+      "type": "formula",
+      "format": "currency",
+      "expression": "F12+F13+F14"
+    },
+    "$ALLPLANPMPM": {
+      "type": "formula",
+      "format": "currency",
+      "expression": "G12+G13+G14"
+    },
+    "$PPO/ALL": {
+      "type": "formula",
+      "format": "number",
+      "expression": "(E12/E15)*100"
+    }
+  }
+}

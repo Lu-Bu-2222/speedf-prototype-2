@@ -1,29 +1,23 @@
-# Speedyf prototype-2
+# FriendlyFill Beta
 
-The original app is unchanged in `C:\Users\adamn\Projects\speedf-prototype`.
-This folder is the next version.
+Fill Word, Excel, PDF, and PowerPoint files from an Excel workbook. Placeholders such as `$TOTAL` map to a cell, an Excel formula, or a filter-and-sum query.
 
-## Job type (top-right menu)
+Finished files are saved in `Documents\Friendlyfill Creations`.
 
-- **Excel → Word** — same as prototype 1 (`$EE` in a .docx)
-- **Excel → Excel** — fill a second workbook (Write to `Summary!B12`, and/or `$tags` in cells)
-- **Excel → PDF** — fillable PDF fields, or a Word/Excel template printed to PDF
+## Download and run
 
-## Query mappings
+1. On the GitHub release **FriendlyFill-Beta**, download the source zip and unzip it.
+2. Double-click `FriendlyFill-Beta.bat`.
 
-Set type to **query**:
+The first launch opens a terminal and installs Python 3.12 if it is missing, then installs the packages in `requirements.txt`. The FriendlyFill window opens when that finishes. Later launches skip the install and open the app.
 
-1. Filter column named `Type` **equals** `A`
-2. Then **sum** column named `Billed Charges`
+Excel, Word, and PowerPoint need to be installed for previews, Excel formulas, and PDF export from Office templates.
 
-That value can replace `$BILLED_A` and/or write to an Excel cell.
+## Jobs
 
-## Run
+- **Excel to Word** replaces `$tags` in a `.docx`
+- **Excel to Excel** writes mapped values into cells
+- **Excel to PDF** fills a PDF, or prints a Word or Excel template to PDF
+- **Excel to Slides** replaces `$tags` in a `.pptx`
 
-Double-click `run.bat`, or:
-
-```powershell
-.\.venv\Scripts\python.exe app.py
-```
-
-Sample Excel pair: `samples\claims-source.xlsx` → `samples\claims-template.xlsx`.
+Formula mappings are calculated by Excel, so worksheet functions such as `SUMIF`, `XLOOKUP`, `FILTER`, and `PMT` work the same way they do in a cell.
